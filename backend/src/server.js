@@ -311,7 +311,10 @@ async function redDe(ip) {
     const datos = {
       asn: j.asn || null,
       red: nombre ? String(nombre).slice(0, 80) : null,
-      esDatacenter: nombre ? NUBES.test(`${nombre} ${j.as_domain || ''}`) : null
+      esDatacenter: nombre ? NUBES.test(`${nombre} ${j.as_domain || ''}`) : null,
+      // El dominio no pasa por Cloudflare (DNS en Spaceship), asi que cf-ipcountry
+      // no llega: el pais sale de aqui.
+      pais: j.country_code ? String(j.country_code).slice(0, 2).toUpperCase() : null
     };
     if (cacheRed.size > 50000) cacheRed.clear();
     cacheRed.set(ip, { en: Date.now(), datos });
@@ -337,10 +340,11 @@ async function registrarVisita(request, variantId, paso, destinoId, idioma) {
     // gate: una IP de EE. UU. con el movil en hindi suele ser una VPN.
     const lengua = String(request.headers['accept-language'] || '').split(',')[0].trim().slice(0, 8).toLowerCase() || idioma;
     const red = await redDe(ip);
+    const paisFinal = pais || red?.pais || null;
     await prisma.$executeRaw`INSERT INTO "Visita"
                    ("id", "variantId", "destinoId", "paso", "ipHash", "pais", "dispositivo", "app", "idioma", "esBot",
                     "ciudad", "region", "zonaHoraria", "asn", "red", "esDatacenter", "referer", "so", "createdAt")
-                 VALUES (gen_random_uuid()::text, ${variantId}, ${destinoId}, ${paso}, ${huella}, ${pais},
+                 VALUES (gen_random_uuid()::text, ${variantId}, ${destinoId}, ${paso}, ${huella}, ${paisFinal},
                          ${dispositivoDe(ua)}, ${appDe(ua)}, ${lengua}, ${!ua || UA_BOT.test(ua)},
                          ${ciudad}, ${region}, ${zona}, ${red?.asn ?? null}, ${red?.red ?? null},
                          ${red?.esDatacenter ?? null}, ${referer}, ${soDe(ua)}, now())`;
