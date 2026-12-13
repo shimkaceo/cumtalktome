@@ -220,7 +220,13 @@ const TABLAS_NUEVAS = [
   `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "red" TEXT`,
   `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "esDatacenter" BOOLEAN`,
   `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "referer" TEXT`,
-  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "so" TEXT`
+  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "so" TEXT`,
+  // Uso diario de ipwho.is (1.000 gratis al dia). Shimka Lab lo lee para la campana.
+  `CREATE TABLE IF NOT EXISTS "UsoGeo" (
+     "dia"       TEXT PRIMARY KEY,
+     "consultas" INTEGER NOT NULL DEFAULT 0,
+     "limite"    BOOLEAN NOT NULL DEFAULT false
+   )`
 ];
 
 async function prepararTablas() {
@@ -305,11 +311,24 @@ const IP_PRIVADA = /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1|fc|fd)
  * guarda 24 h, es una consulta por persona y dia. Da pais, region, ciudad,
  * zona horaria y la red (ASN e ISP).
  */
+/** Apunta una consulta del dia (UTC, como cuenta ipwho.is) y, si toca, que se acabo el cupo. */
+function apuntarUsoGeo(limite) {
+  const dia = new Date().toISOString().slice(0, 10);
+  prisma.$executeRaw`INSERT INTO "UsoGeo" ("dia", "consultas", "limite") VALUES (${dia}, 1, ${limite})
+                     ON CONFLICT ("dia") DO UPDATE SET "consultas" = "UsoGeo"."consultas" + 1,
+                                                      "limite" = "UsoGeo"."limite" OR ${limite}`
+    .catch((e) => console.error(`UsoGeo: ${e.message}`));
+}
+
 async function ipwhois(ip) {
   const r = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, { signal: AbortSignal.timeout(1500) });
-  if (!r.ok) return null;
-  const j = await r.json();
-  if (!j || j.success === false) return null;
+  let j = null;
+  try { j = await r.json(); } catch {}
+  // Sin cupo: 429/403, o success:false con un mensaje de limite.
+  const sinCupo = r.status === 429 || r.status === 403 ||
+    (j && j.success === false && /limit|quota|exceed|reached/i.test(String(j.message || '')));
+  apuntarUsoGeo(sinCupo);
+  if (!r.ok || !j || j.success === false) return null;
   const c = j.connection || {};
   const nombre = c.isp || c.org || null;
   return {
