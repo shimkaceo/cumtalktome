@@ -289,7 +289,7 @@ function cabecera(request, nombre) {
  * proveedor y si es un servidor/nube. Un clic desde Amazon, Google Cloud o un
  * hosting no es una persona con un movil: es un bot, un escaner o una VPN.
  *
- * Solo si existe IPINFO_TOKEN. Se guarda en memoria 24 h por IP y se espera
+ * Con IPINFO_TOKEN se usa IPinfo; sin el, ipwho.is (abajo). Se guarda en memoria 24 h por IP y se espera
  * como mucho 800 ms: si tarda mas, la visita se apunta sin esos datos. Nunca
  * retrasa la redireccion (registrarVisita no se espera).
  */
@@ -297,10 +297,46 @@ const IPINFO_TOKEN = process.env.IPINFO_TOKEN || '';
 const cacheRed = new Map();
 const NUBES = /amazon|aws|google|microsoft|azure|digitalocean|ovh|hetzner|linode|akamai|vultr|choopa|oracle|alibaba|tencent|m247|datacamp|leaseweb|contabo|scaleway|cloudflare|fastly|hostinger|ionos|godaddy|hosting|server|data ?cent|colo|vps|cdn77|zenlayer|psychz|quadranet|g-core|gcore|constant company|packet|equinix/i;
 
+const IP_PRIVADA = /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1|fc|fd)/i;
+
+/**
+ * Sin token de IPinfo: ipwho.is, lo mismo que usan los formularios de
+ * shimka.team. Gratis y sin cuenta, 1.000 consultas al dia; como cada IP se
+ * guarda 24 h, es una consulta por persona y dia. Da pais, region, ciudad,
+ * zona horaria y la red (ASN e ISP).
+ */
+async function ipwhois(ip) {
+  const r = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, { signal: AbortSignal.timeout(1500) });
+  if (!r.ok) return null;
+  const j = await r.json();
+  if (!j || j.success === false) return null;
+  const c = j.connection || {};
+  const nombre = c.isp || c.org || null;
+  return {
+    asn: c.asn ? `AS${c.asn}` : null,
+    red: nombre ? String(nombre).slice(0, 80) : null,
+    esDatacenter: nombre ? NUBES.test(`${nombre} ${c.org || ''} ${c.domain || ''}`) : null,
+    pais: j.country_code ? String(j.country_code).slice(0, 2).toUpperCase() : null,
+    ciudad: j.city ? String(j.city).slice(0, 80) : null,
+    region: j.region ? String(j.region).slice(0, 80) : null,
+    zona: j.timezone?.id ? String(j.timezone.id).slice(0, 80) : null
+  };
+}
+
 async function redDe(ip) {
-  if (!IPINFO_TOKEN || !ip) return null;
+  if (!ip || IP_PRIVADA.test(ip)) return null;
   const guardado = cacheRed.get(ip);
   if (guardado && Date.now() - guardado.en < 864e5) return guardado.datos;
+  if (!IPINFO_TOKEN) {
+    try {
+      const datos = await ipwhois(ip);
+      if (cacheRed.size > 50000) cacheRed.clear();
+      if (datos) cacheRed.set(ip, { en: Date.now(), datos });
+      return datos;
+    } catch {
+      return null;
+    }
+  }
   try {
     const r = await fetch(`https://api.ipinfo.io/lite/${encodeURIComponent(ip)}?token=${IPINFO_TOKEN}`, {
       signal: AbortSignal.timeout(800)
@@ -341,12 +377,15 @@ async function registrarVisita(request, variantId, paso, destinoId, idioma) {
     const lengua = String(request.headers['accept-language'] || '').split(',')[0].trim().slice(0, 8).toLowerCase() || idioma;
     const red = await redDe(ip);
     const paisFinal = pais || red?.pais || null;
+    const ciudadFinal = ciudad || red?.ciudad || null;
+    const regionFinal = region || red?.region || null;
+    const zonaFinal = zona || red?.zona || null;
     await prisma.$executeRaw`INSERT INTO "Visita"
                    ("id", "variantId", "destinoId", "paso", "ipHash", "pais", "dispositivo", "app", "idioma", "esBot",
                     "ciudad", "region", "zonaHoraria", "asn", "red", "esDatacenter", "referer", "so", "createdAt")
                  VALUES (gen_random_uuid()::text, ${variantId}, ${destinoId}, ${paso}, ${huella}, ${paisFinal},
                          ${dispositivoDe(ua)}, ${appDe(ua)}, ${lengua}, ${!ua || UA_BOT.test(ua)},
-                         ${ciudad}, ${region}, ${zona}, ${red?.asn ?? null}, ${red?.red ?? null},
+                         ${ciudadFinal}, ${regionFinal}, ${zonaFinal}, ${red?.asn ?? null}, ${red?.red ?? null},
                          ${red?.esDatacenter ?? null}, ${referer}, ${soDe(ua)}, now())`;
   } catch (e) {
     console.error(`Visita ${variantId}: ${e.message}`);
