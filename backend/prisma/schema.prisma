@@ -114,6 +114,14 @@ model Visita {
   app           String?
   idioma        String?
   esBot         Boolean        @default(false)
+  ciudad        String?
+  region        String?
+  zonaHoraria   String?
+  asn           String?
+  red           String?
+  esDatacenter  Boolean?
+  referer       String?
+  so            String?
   createdAt     DateTime       @default(now())
 
   @@index([variantId, createdAt])

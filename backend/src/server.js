@@ -209,7 +209,18 @@ const TABLAS_NUEVAS = [
        REFERENCES "LinkVariant"("id") ON DELETE CASCADE ON UPDATE CASCADE
    )`,
   `CREATE INDEX IF NOT EXISTS "Visita_variantId_createdAt_idx" ON "Visita"("variantId", "createdAt")`,
-  `CREATE INDEX IF NOT EXISTS "Visita_createdAt_idx" ON "Visita"("createdAt")`
+  `CREATE INDEX IF NOT EXISTS "Visita_createdAt_idx" ON "Visita"("createdAt")`,
+  // Analisis de trafico (dic 2026): de donde viene cada visita con mas detalle.
+  // ciudad/region/zonaHoraria salen de Cloudflare ("Add visitor location
+  // headers"); red/asn/esDatacenter, de IPinfo Lite si hay IPINFO_TOKEN.
+  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "ciudad" TEXT`,
+  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "region" TEXT`,
+  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "zonaHoraria" TEXT`,
+  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "asn" TEXT`,
+  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "red" TEXT`,
+  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "esDatacenter" BOOLEAN`,
+  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "referer" TEXT`,
+  `ALTER TABLE "Visita" ADD COLUMN IF NOT EXISTS "so" TEXT`
 ];
 
 async function prepararTablas() {
@@ -254,17 +265,88 @@ function appDe(ua) {
   return 'navegador';
 }
 
-function registrarVisita(request, variantId, paso, destinoId, idioma) {
-  const ua = request.headers['user-agent'] || '';
-  const ip = ipDe(request);
-  const huella = ip ? createHash('sha256').update(`${SAL_CLICS}:${ip}`).digest('hex') : null;
-  const pais = (request.headers['cf-ipcountry'] || '').slice(0, 2).toUpperCase() || null;
-  prisma
-    .$executeRaw`INSERT INTO "Visita"
-                   ("id", "variantId", "destinoId", "paso", "ipHash", "pais", "dispositivo", "app", "idioma", "esBot", "createdAt")
+/** Sistema y version ("iOS 18", "Android 14"): los iPhone viejos y los raros dicen mucho. */
+function soDe(ua) {
+  let m = ua.match(/(?:iPhone|CPU) OS (\d+)/i);
+  if (m) return `iOS ${m[1]}`;
+  m = ua.match(/Android (\d+)/i);
+  if (m) return `Android ${m[1]}`;
+  if (/windows/i.test(ua)) return 'Windows';
+  if (/macintosh/i.test(ua)) return 'macOS';
+  if (/linux/i.test(ua)) return 'Linux';
+  return null;
+}
+
+/** Cabecera de Cloudflare, ya decodificada (las ciudades vienen con %20 a veces). */
+function cabecera(request, nombre) {
+  const v = request.headers[nombre];
+  if (!v) return null;
+  try { return decodeURIComponent(String(v)).slice(0, 80); } catch { return String(v).slice(0, 80); }
+}
+
+/**
+ * La red de una IP (IPinfo Lite, gratis): numero de red (ASN), nombre del
+ * proveedor y si es un servidor/nube. Un clic desde Amazon, Google Cloud o un
+ * hosting no es una persona con un movil: es un bot, un escaner o una VPN.
+ *
+ * Solo si existe IPINFO_TOKEN. Se guarda en memoria 24 h por IP y se espera
+ * como mucho 800 ms: si tarda mas, la visita se apunta sin esos datos. Nunca
+ * retrasa la redireccion (registrarVisita no se espera).
+ */
+const IPINFO_TOKEN = process.env.IPINFO_TOKEN || '';
+const cacheRed = new Map();
+const NUBES = /amazon|aws|google|microsoft|azure|digitalocean|ovh|hetzner|linode|akamai|vultr|choopa|oracle|alibaba|tencent|m247|datacamp|leaseweb|contabo|scaleway|cloudflare|fastly|hostinger|ionos|godaddy|hosting|server|data ?cent|colo|vps|cdn77|zenlayer|psychz|quadranet|g-core|gcore|constant company|packet|equinix/i;
+
+async function redDe(ip) {
+  if (!IPINFO_TOKEN || !ip) return null;
+  const guardado = cacheRed.get(ip);
+  if (guardado && Date.now() - guardado.en < 864e5) return guardado.datos;
+  try {
+    const r = await fetch(`https://api.ipinfo.io/lite/${encodeURIComponent(ip)}?token=${IPINFO_TOKEN}`, {
+      signal: AbortSignal.timeout(800)
+    });
+    if (!r.ok) return null;
+    const j = await r.json();
+    const nombre = j.as_name || null;
+    const datos = {
+      asn: j.asn || null,
+      red: nombre ? String(nombre).slice(0, 80) : null,
+      esDatacenter: nombre ? NUBES.test(`${nombre} ${j.as_domain || ''}`) : null
+    };
+    if (cacheRed.size > 50000) cacheRed.clear();
+    cacheRed.set(ip, { en: Date.now(), datos });
+    return datos;
+  } catch {
+    return null;
+  }
+}
+
+async function registrarVisita(request, variantId, paso, destinoId, idioma) {
+  try {
+    const ua = request.headers['user-agent'] || '';
+    const ip = ipDe(request);
+    const huella = ip ? createHash('sha256').update(`${SAL_CLICS}:${ip}`).digest('hex') : null;
+    const pais = (request.headers['cf-ipcountry'] || '').slice(0, 2).toUpperCase() || null;
+    const ciudad = cabecera(request, 'cf-ipcity');
+    const region = cabecera(request, 'cf-region');
+    const zona = cabecera(request, 'cf-timezone');
+    // De que web viene, solo el dominio (nunca la ruta: podria llevar datos de la persona).
+    let referer = null;
+    try { referer = request.headers['referer'] ? new URL(request.headers['referer']).hostname.slice(0, 80) : null; } catch {}
+    // El idioma de verdad del movil ("en-us", "hi-in"...), no solo es/en del age
+    // gate: una IP de EE. UU. con el movil en hindi suele ser una VPN.
+    const lengua = String(request.headers['accept-language'] || '').split(',')[0].trim().slice(0, 8).toLowerCase() || idioma;
+    const red = await redDe(ip);
+    await prisma.$executeRaw`INSERT INTO "Visita"
+                   ("id", "variantId", "destinoId", "paso", "ipHash", "pais", "dispositivo", "app", "idioma", "esBot",
+                    "ciudad", "region", "zonaHoraria", "asn", "red", "esDatacenter", "referer", "so", "createdAt")
                  VALUES (gen_random_uuid()::text, ${variantId}, ${destinoId}, ${paso}, ${huella}, ${pais},
-                         ${dispositivoDe(ua)}, ${appDe(ua)}, ${idioma}, ${!ua || UA_BOT.test(ua)}, now())`
-    .catch((e) => console.error(`Visita ${variantId}: ${e.message}`));
+                         ${dispositivoDe(ua)}, ${appDe(ua)}, ${lengua}, ${!ua || UA_BOT.test(ua)},
+                         ${ciudad}, ${region}, ${zona}, ${red?.asn ?? null}, ${red?.red ?? null},
+                         ${red?.esDatacenter ?? null}, ${referer}, ${soDe(ua)}, now())`;
+  } catch (e) {
+    console.error(`Visita ${variantId}: ${e.message}`);
+  }
 }
 
 /**
